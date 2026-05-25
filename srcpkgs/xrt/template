@@ -1,0 +1,84 @@
+# Template file for 'xrt'
+pkgname=xrt
+version=2.23.0
+revision=1
+# xdna-driver commit; its 'xrt' submodule is pinned to 94e29e8 (XRT 2.23.0)
+_xdna_commit=0220d14fa02e6220d510e61baa1b130af61f60ed
+archs="x86_64*"
+hostmakedepends="cmake ninja pkg-config git protobuf"
+makedepends="boost-devel libdrm-devel ocl-icd-devel OpenCL-Headers OpenCL-CLHPP
+ openssl-devel libcurl-devel protobuf-devel rapidjson ncurses-devel systemtap-devel
+ eudev-libudev-devel elfutils-devel libuuid-devel libffi-devel python3-devel"
+short_desc="Xilinx/AMD Runtime (XRT) - userspace for AMD XDNA NPU"
+maintainer="Owen Law <owenlaw222@gmail.com>"
+license="Apache-2.0"
+homepage="https://github.com/amd/xdna-driver"
+nocross=yes
+subpackages="xrt-xdna"
+
+# XRT installs to /opt; don't let xbps mangle the non-standard prefix.
+_prefix="/opt/xilinx/xrt"
+
+do_fetch() {
+	# Source uses git submodules (XRT is a submodule of xdna-driver), so a
+	# release tarball won't work; clone pinned to exact commits.
+	git clone https://github.com/amd/xdna-driver "$wrksrc"
+	cd "$wrksrc"
+	git checkout "$_xdna_commit"
+	git submodule update --init --recursive --depth 1
+}
+
+post_patch() {
+	# CMake/pkg.cmake FATAL_ERRORs on any distro that isn't deb/rpm/arch.
+	# We never invoke CPack (install only), so just make the unknown-flavor
+	# branch non-fatal so configure succeeds on Void.
+	vsed -i CMake/pkg.cmake \
+		-e 's/message(FATAL_ERROR "Unknown Linux package flavor/message(STATUS "Unknown Linux package flavor/'
+	# Void's GCC is very new; -Werror in the shim breaks on new warnings.
+	vsed -i src/shim/CMakeLists.txt -e '/"-Werror"/d'
+	# pybind11 isn't packaged on Void; the pyxrt bindings are optional and
+	# already guarded by if(pybind11_FOUND), so drop the hard REQUIRED.
+	vsed -i xrt/src/python/pybind11/CMakeLists.txt \
+		-e 's/find_package(pybind11 2.6.0 REQUIRED/find_package(pybind11 2.6.0/'
+}
+
+do_build() {
+	# 1) XRT base (from the xrt submodule): tools, libs, headers.
+	cmake -B build-base -G Ninja "$wrksrc/xrt/src" \
+		-DXRT_NPU=1 \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX="$_prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DXRT_ENABLE_WERROR=0
+	cmake --build build-base
+
+	# 2) XDNA shim plugin (native mode), userspace only.
+	cmake -B build-shim -G Ninja "$wrksrc" \
+		-DSKIP_KMOD=1 \
+		-DBUILD_VXDNA=0 \
+		-DUMQ_HELLO_TEST=n \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX="$_prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DXRT_ENABLE_WERROR=0
+	cmake --build build-shim
+}
+
+do_install() {
+	DESTDIR="$DESTDIR" cmake --install build-base
+	DESTDIR="$DESTDIR" cmake --install build-shim
+	# Shim build copies test artifacts to an absolute /bins dir; drop it.
+	rm -rf "$DESTDIR/bins"
+
+	# Non-root NPU access + memlock for buffer pinning.
+	vinstall "$FILESDIR/99-amdxdna.rules" 644 usr/lib/udev/rules.d
+	vinstall "$FILESDIR/99-amdxdna.conf" 644 etc/security/limits.d
+}
+
+xrt-xdna_package() {
+	short_desc+=" - XDNA (Ryzen AI NPU) shim plugin"
+	depends="xrt>=${version}_${revision}"
+	pkg_install() {
+		vmove "${_prefix}/lib/libxrt_driver_xdna.so*"
+	}
+}

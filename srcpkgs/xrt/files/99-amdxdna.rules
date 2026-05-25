@@ -1,0 +1,2 @@
+# AMD XDNA NPU (/dev/accel/accelN) - allow non-root access via the video group
+SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="video", MODE="0660"
